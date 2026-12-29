@@ -1,0 +1,1321 @@
+// tgit —— tinygit：Chronospp 的内容寻址快照版本控制
+//
+// 运行：
+//   chpp run tgit.chpp <command> ...
+//   chpp cbe tgit.chpp -o tgit.exe
+//   tgit <command> ...
+//
+// 数据目录：当前工作目录下的 .tgit/
+//   HEAD                    当前分支（ref: <branch> 或 detached:<snapshot>）
+//   refs/heads/<branch>     分支指向的快照 id
+//   snapshots/<id>.json     快照元数据（父快照、消息、路径→内容哈希）
+//   objects/<前两位>/<hash> 按 SHA-256 内容寻址的文件对象（只存一份）
+//
+// 全局配置：~/.tgit/config.json（proxy / proxy_base）
+
+import "os"
+import "fs"
+import "json"
+import "crypto"
+import "ffi"
+import "requests"
+
+const VERSION = "0.1.0"
+const DEFAULT_BRANCH = "main"
+const MAX_FILE_BYTES = 16777216
+const DEFAULT_PROXY_BASE = "https://gh-proxy.com/"
+
+// ── CLI 参数读取（Windows 用 FFI 读取 GetCommandLineA；Unix 读 /proc/self/cmdline） ──
+
+fn bytesToText(bytes) {
+    make digits = "0123456789abcdef"
+    make hex = ""
+    for b in bytes {
+        make n = b % 256
+        if n < 0 {
+            n = n + 256
+        }
+        hex = hex + digits[floor(n / 16)] + digits[n % 16]
+    }
+    return crypto.hexDecode(hex)
+}
+
+fn splitWinArgs(s) {
+    make out = []
+    make cur = ""
+    make inQuote = false
+    make has = false
+    make i = 0
+    make text = str(s)
+    while i < len(text) {
+        make ch = text[i]
+        if ch == "\"" {
+            inQuote = !inQuote
+            has = true
+        } else if !inQuote && (ch == " " || ch == "\t") {
+            if has {
+                out.push(cur)
+                cur = ""
+                has = false
+            }
+        } else {
+            cur = cur + ch
+            has = true
+        }
+        i = i + 1
+    }
+    if has {
+        out.push(cur)
+    }
+    return out
+}
+
+fn unixRawArgs() {
+    make data = []
+    try {
+        data = os.readBinary("/proc/self/cmdline")
+    } catch (e) {
+        data = []
+    }
+    make out = []
+    make cur = []
+    for b in data {
+        if b == 0 {
+            if len(cur) > 0 {
+                out.push(bytesToText(cur))
+                cur = []
+            }
+        } else {
+            cur.push(b)
+        }
+    }
+    if len(cur) > 0 {
+        out.push(bytesToText(cur))
+    }
+    return out
+}
+
+fn rawArgs() {
+    if os.getenv("OS") == "Windows_NT" {
+        try {
+            make k = ffi.load("kernel32.dll")
+            make p = k.call("GetCommandLineA")
+            return splitWinArgs(ffi.str(p))
+        } catch (e) {
+            return []
+        }
+    }
+    return unixRawArgs()
+}
+
+fn cliArgs() {
+    // 解释器下 chpp run 不会把额外参数传给脚本；可用 TGIT_ARGS 传入参数。
+    make envArgs = os.getenv("TGIT_ARGS")
+    if len(envArgs) > 0 {
+        return splitWinArgs(envArgs)
+    }
+    make raw = rawArgs()
+    if len(raw) >= 3 && raw[1] == "run" && fs.base(raw[0]).lower().contains("chpp") {
+        make out = []
+        make i = 3
+        while i < len(raw) {
+            out.push(raw[i])
+            i = i + 1
+        }
+        return out
+    }
+    make out = []
+    make i = 1
+    while i < len(raw) {
+        out.push(raw[i])
+        i = i + 1
+    }
+    return out
+}
+
+// ── 路径、配置与代理 ─────────────────────────────────────
+
+fn homeDir() {
+    make h = os.getenv("HOME")
+    if len(h) > 0 {
+        return h
+    }
+    h = os.getenv("USERPROFILE")
+    if len(h) > 0 {
+        return h
+    }
+    return "."
+}
+
+fn tgitHome() {
+    return fs.join(homeDir(), ".tgit")
+}
+
+fn configPath() {
+    return fs.join(tgitHome(), "config.json")
+}
+
+fn loadConfig() {
+    make cfg = {"proxy": false, "proxy_base": DEFAULT_PROXY_BASE}
+    make p = configPath()
+    if fs.exists(p) && !fs.isDir(p) {
+        try {
+            make parsed = json.parse(fs.read(p))
+            if type(parsed) == "HASH" {
+                if type(parsed["proxy"]) == "BOOLEAN" {
+                    cfg["proxy"] = parsed["proxy"]
+                }
+                if type(parsed["proxy_base"]) == "STRING" && len(str(parsed["proxy_base"])) > 0 {
+                    cfg["proxy_base"] = str(parsed["proxy_base"])
+                }
+            }
+        } catch (e) {
+        }
+    }
+    return cfg
+}
+
+fn saveConfig(cfg) {
+    fs.mkdir(tgitHome())
+    fs.write(configPath(), json.pretty(cfg) + "\n")
+}
+
+fn proxyBaseOf(cfg) {
+    make b = str(cfg["proxy_base"]).trim()
+    make envBase = os.getenv("TGIT_PROXY_BASE").trim()
+    if len(envBase) > 0 {
+        b = envBase
+    }
+    if len(b) == 0 {
+        b = DEFAULT_PROXY_BASE
+    }
+    if b[len(b) - 1] != "/" {
+        b = b + "/"
+    }
+    return b
+}
+
+fn isGithubUrl(url) {
+    make u = str(url).lower()
+    return u.indexOf("https://github.com/") == 0 || u.indexOf("http://github.com/") == 0 || u.indexOf("github.com/") == 0 || u.indexOf("https://api.github.com/") == 0 || u.indexOf("http://api.github.com/") == 0 || u.indexOf("https://raw.githubusercontent.com/") == 0 || u.indexOf("http://raw.githubusercontent.com/") == 0
+}
+
+fn applyProxy(url, cfg) {
+    if cfg["proxy"] == true && isGithubUrl(url) {
+        return proxyBaseOf(cfg) + str(url)
+    }
+    return str(url)
+}
+
+fn parseGithubRepo(input) {
+    make u = str(input).trim()
+    if u.indexOf("https://") != 0 && u.indexOf("http://") != 0 {
+        if u.indexOf("github.com/") != 0 {
+            u = "github.com/" + u
+        }
+        u = "https://" + u
+    }
+    if !u.lower().contains("github.com/") {
+        throw "clone supports GitHub repository URLs: " + str(input)
+    }
+    while len(u) > 0 && u[len(u) - 1] == "/" {
+        u = u[:len(u) - 1]
+    }
+    make parts = u.split("/")
+    make idx = -1
+    make i = 0
+    while i < len(parts) {
+        if parts[i].lower() == "github.com" {
+            idx = i
+        }
+        i = i + 1
+    }
+    if idx < 0 || idx + 2 >= len(parts) {
+        throw "invalid GitHub repository URL: " + str(input)
+    }
+    make owner = parts[idx + 1]
+    make repo = parts[idx + 2]
+    if len(repo) >= 4 && repo[len(repo) - 4:].lower() == ".git" {
+        repo = repo[:len(repo) - 4]
+    }
+    if len(owner) == 0 || len(repo) == 0 {
+        throw "invalid GitHub repository URL: " + str(input)
+    }
+    return {"owner": owner, "repo": repo}
+}
+
+fn apiBaseUrl() {
+    make b = os.getenv("TGIT_API_BASE").trim()
+    if len(b) == 0 {
+        b = "https://api.github.com"
+    }
+    while len(b) > 0 && b[len(b) - 1] == "/" {
+        b = b[:len(b) - 1]
+    }
+    return b
+}
+
+fn rawBaseUrl() {
+    make b = os.getenv("TGIT_RAW_BASE").trim()
+    if len(b) == 0 {
+        b = "https://raw.githubusercontent.com"
+    }
+    while len(b) > 0 && b[len(b) - 1] == "/" {
+        b = b[:len(b) - 1]
+    }
+    return b
+}
+
+fn validRelPath(rel) {
+    if type(rel) != "STRING" || len(str(rel)) == 0 {
+        return false
+    }
+    if str(rel).contains("..") || str(rel).contains("\\") || str(rel)[0] == "/" {
+        return false
+    }
+    for part in str(rel).split("/") {
+        if len(part) == 0 || part == "." {
+            return false
+        }
+    }
+    return true
+}
+
+fn fetchJson(url, cfg) {
+    make full = applyProxy(url, cfg)
+    make r = requests.get(full)
+    make status = 0
+    if r["status"] != nil {
+        status = int(r["status"])
+    }
+    if status < 200 || status >= 300 {
+        throw "GitHub API HTTP " + str(status) + ": " + full
+    }
+    return json.parse(str(r["text"]))
+}
+
+fn defaultCloneDir(url) {
+    make u = str(url).trim()
+    while len(u) > 0 && u[len(u) - 1] == "/" {
+        u = u[:len(u) - 1]
+    }
+    make parts = u.split("/")
+    make name = ""
+    if len(parts) > 0 {
+        name = str(parts[len(parts) - 1])
+    }
+    if name.lower().contains(".tar.gz") && len(name) > 7 {
+        name = name[:len(name) - 7]
+    } else if name.lower().contains(".tgz") && len(name) > 4 {
+        name = name[:len(name) - 4]
+    }
+    if len(name) == 0 {
+        name = "repo"
+    }
+    return name
+}
+
+fn cmdEnableProxy() {
+    make cfg = loadConfig()
+    cfg["proxy"] = true
+    saveConfig(cfg)
+    print("gh-proxy acceleration: enabled")
+    print("proxy base: " + proxyBaseOf(cfg))
+    print("config: " + configPath())
+}
+
+fn cmdDisableProxy() {
+    make cfg = loadConfig()
+    cfg["proxy"] = false
+    saveConfig(cfg)
+    print("gh-proxy acceleration: disabled")
+    print("config: " + configPath())
+}
+
+fn cmdProxyStatus() {
+    make cfg = loadConfig()
+    if cfg["proxy"] == true {
+        print("gh-proxy acceleration: enabled")
+    } else {
+        print("gh-proxy acceleration: disabled")
+    }
+    print("proxy base: " + proxyBaseOf(cfg))
+    print("config: " + configPath())
+}
+
+fn cmdResolveUrl(args) {
+    make url = ""
+    make i = 0
+    while i < len(args) {
+        make a = args[i]
+        if url == "" {
+            url = a
+        }
+        i = i + 1
+    }
+    if url == "" {
+        throw "usage: tgit --resolve-url <url>"
+    }
+    print(applyProxy(url, loadConfig()))
+}
+
+// ── 仓库路径与基础读取 ────────────────────────────────────
+
+fn repoRoot() {
+    return fs.join(os.cwd(), ".tgit")
+}
+
+fn repoExists() {
+    return fs.isDir(repoRoot())
+}
+
+fn requireRepo() {
+    if !repoExists() {
+        throw "not a tgit repository (run 'tgit init')"
+    }
+}
+
+fn headPath() {
+    return fs.join(repoRoot(), "HEAD")
+}
+
+fn refPath(branch) {
+    return fs.join(repoRoot(), "refs", "heads", branch)
+}
+
+fn snapshotDir() {
+    return fs.join(repoRoot(), "snapshots")
+}
+
+fn snapshotPath(id) {
+    return fs.join(snapshotDir(), id + ".json")
+}
+
+fn objectPath(hash) {
+    return fs.join(repoRoot(), "objects", hash[0:2], hash)
+}
+
+fn emptyMap() {
+    return json.parse("{}")
+}
+
+fn validBranchName(name) {
+    if type(name) != "STRING" || len(str(name)) == 0 {
+        return false
+    }
+    make s = str(name)
+    if s == "HEAD" || s == "detached" {
+        return false
+    }
+    if s.contains("/") || s.contains("\\") || s.contains("..") || s.contains(" ") {
+        return false
+    }
+    return true
+}
+
+fn readHeadRef() {
+    make p = headPath()
+    if !fs.exists(p) {
+        return "ref: " + DEFAULT_BRANCH
+    }
+    return fs.read(p).trim()
+}
+
+fn currentBranch() {
+    make h = readHeadRef()
+    if h.indexOf("ref: ") == 0 {
+        return h[5:].trim()
+    }
+    if h.indexOf("detached:") == 0 {
+        return "detached"
+    }
+    return h
+}
+
+fn branchSnapshot(branch) {
+    make p = refPath(branch)
+    if fs.exists(p) && !fs.isDir(p) {
+        return fs.read(p).trim()
+    }
+    return ""
+}
+
+fn headSnapshot() {
+    make h = readHeadRef()
+    if h.indexOf("ref: ") == 0 {
+        return branchSnapshot(h[5:].trim())
+    }
+    if h.indexOf("detached:") == 0 {
+        return h[9:].trim()
+    }
+    return ""
+}
+
+fn setHeadBranch(branch) {
+    fs.mkdir(fs.join(repoRoot(), "refs", "heads"))
+    fs.write(headPath(), "ref: " + branch + "\n")
+}
+
+fn setHeadDetached(id) {
+    fs.write(headPath(), "detached:" + id + "\n")
+}
+
+fn loadSnapshot(id) {
+    make p = snapshotPath(str(id))
+    if !fs.exists(p) {
+        throw "snapshot not found: " + str(id)
+    }
+    make parsed = json.parse(fs.read(p))
+    if type(parsed) != "HASH" {
+        throw "snapshot is corrupt: " + str(id)
+    }
+    return parsed
+}
+
+fn resolveRev(rev) {
+    make r = str(rev).trim()
+    if len(r) == 0 || r == "HEAD" {
+        make h = headSnapshot()
+        if len(h) == 0 {
+            throw "no snapshots yet"
+        }
+        return h
+    }
+    if validBranchName(r) {
+        make b = branchSnapshot(r)
+        if len(b) > 0 {
+            return b
+        }
+    }
+    if fs.exists(snapshotPath(r)) {
+        return r
+    }
+    make matches = []
+    make names = fs.list(snapshotDir())
+    for name in names {
+        if len(name) > 5 {
+            make id = name[:len(name) - 5]
+            if id.indexOf(r) == 0 {
+                matches.push(id)
+            }
+        }
+    }
+    if len(matches) == 1 {
+        return matches[0]
+    }
+    if len(matches) == 0 {
+        throw "unknown revision: " + r
+    }
+    throw "ambiguous revision: " + r
+}
+
+// ── 扫描与对象存储 ────────────────────────────────────────
+
+fn sortStrings(arr) {
+    make out = []
+    for x in arr {
+        out.push(x)
+    }
+    make i = 1
+    while i < len(out) {
+        make key = out[i]
+        make j = i - 1
+        make done = false
+        while j >= 0 && !done {
+            if str(out[j]) > str(key) {
+                out[j + 1] = out[j]
+                j = j - 1
+            } else {
+                done = true
+            }
+        }
+        out[j + 1] = key
+        i = i + 1
+    }
+    return out
+}
+
+fn ignoredDir(name) {
+    make low = str(name).lower()
+    return low == ".tgit" || low == ".git" || low == "node_modules" || low == ".webview2" || low == "__pycache__" || low == "dist" || low == "build" || low == "target" || low == ".cache"
+}
+
+fn ignoredFile(name) {
+    make low = str(name).lower()
+    return low == ".ds_store" || low == "thumbs.db"
+}
+
+fn walkWork(dir, rel, out) {
+    make names = fs.list(dir)
+    for name in names {
+        make low = str(name).lower()
+        make childRel = name
+        if len(rel) > 0 {
+            childRel = rel + "/" + name
+        }
+        make full = fs.join(dir, name)
+        if fs.isDir(full) {
+            if !ignoredDir(low) {
+                walkWork(full, childRel, out)
+            }
+        } else if !ignoredFile(low) {
+            make sz = 0
+            try {
+                sz = fs.size(full)
+            } catch (e) {
+                sz = 0
+            }
+            if sz <= MAX_FILE_BYTES {
+                out.push(childRel)
+            } else {
+                print("tgit: warning: skipping large file " + childRel)
+            }
+        }
+    }
+}
+
+fn scanFiles() {
+    make files = []
+    walkWork(os.cwd(), "", files)
+    return sortStrings(files)
+}
+
+fn hashOfFile(full) {
+    return crypto.sha256(fs.read(full))
+}
+
+fn storeObject(hash, raw) {
+    make p = objectPath(hash)
+    if fs.exists(p) {
+        return false
+    }
+    fs.mkdir(fs.dir(p))
+    fs.write(p, raw)
+    return true
+}
+
+fn objectText(hash) {
+    return fs.read(objectPath(str(hash)))
+}
+
+fn objectBytes(hash) {
+    return os.readBinary(objectPath(str(hash)))
+}
+
+// ── init / snapshot / status ─────────────────────────────
+
+fn initRepo() {
+    if repoExists() {
+        print("Reinitialized existing tgit repository in " + repoRoot())
+        return
+    }
+    fs.mkdir(fs.join(repoRoot(), "objects"))
+    fs.mkdir(snapshotDir())
+    fs.mkdir(fs.join(repoRoot(), "refs", "heads"))
+    fs.write(headPath(), "ref: " + DEFAULT_BRANCH + "\n")
+    print("Initialized empty tgit repository in " + repoRoot())
+}
+
+fn createSnapshot(message) {
+    requireRepo()
+    make branch = currentBranch()
+    if branch == "detached" {
+        throw "detached HEAD: create a branch with 'tgit checkout -b <name>' before snapshotting"
+    }
+    make parent = headSnapshot()
+    make files = scanFiles()
+    make fileMap = emptyMap()
+    make timeText = str(now())
+    make canonParts = []
+    make newCount = 0
+    for rel in files {
+        make full = fs.join(os.cwd(), rel)
+        make raw = fs.read(full)
+        make h = crypto.sha256(raw)
+        fileMap[rel] = h
+        if storeObject(h, raw) {
+            newCount = newCount + 1
+        }
+        canonParts.push(rel + ":" + h + "\n")
+    }
+    make canon = "branch=" + branch + "\nparent=" + parent + "\nmessage=" + message + "\ntime=" + timeText + "\n" + canonParts.join("")
+    make id = crypto.sha256(canon)
+    make snap = {
+        "id": id,
+        "parent": parent,
+        "branch": branch,
+        "message": message,
+        "time": timeText,
+        "files": fileMap
+    }
+    fs.mkdir(snapshotDir())
+    fs.write(snapshotPath(id), json.stringify(snap) + "\n")
+    fs.mkdir(fs.join(repoRoot(), "refs", "heads"))
+    fs.write(refPath(branch), id + "\n")
+    print("[" + branch + " " + id[:7] + "] " + message)
+    print(str(len(files)) + " files, " + str(newCount) + " new objects")
+    return id
+}
+
+fn cmdStatus() {
+    requireRepo()
+    make branch = currentBranch()
+    make head = headSnapshot()
+    print("On branch " + branch)
+    if len(head) == 0 {
+        print("No snapshots yet")
+        for rel in scanFiles() {
+            print("  added: " + rel)
+        }
+        return
+    }
+    make snap = loadSnapshot(head)
+    make oldFiles = snap["files"]
+    make curFiles = scanFiles()
+    make curMap = emptyMap()
+    for rel in curFiles {
+        curMap[rel] = hashOfFile(fs.join(os.cwd(), rel))
+    }
+    make added = []
+    make modified = []
+    make deleted = []
+    for rel in curFiles {
+        if oldFiles[rel] == nil {
+            added.push(rel)
+        } else if str(oldFiles[rel]) != str(curMap[rel]) {
+            modified.push(rel)
+        }
+    }
+    for rel in keys(oldFiles) {
+        if curMap[rel] == nil {
+            deleted.push(rel)
+        }
+    }
+    print("Snapshot " + head[:7])
+    if len(added) + len(modified) + len(deleted) == 0 {
+        print("nothing to commit, working tree clean")
+        return
+    }
+    for rel in sortStrings(added) {
+        print("  added: " + rel)
+    }
+    for rel in sortStrings(modified) {
+        print("  modified: " + rel)
+    }
+    for rel in sortStrings(deleted) {
+        print("  deleted: " + rel)
+    }
+}
+
+fn cmdLog(args) {
+    requireRepo()
+    make oneline = args.contains("--oneline")
+    make limit = 20
+    make i = 0
+    while i < len(args) {
+        if args[i] == "-n" || args[i] == "--limit" {
+            if i + 1 < len(args) {
+                try {
+                    limit = int(args[i + 1])
+                } catch (e) {
+                    throw "invalid limit: " + str(args[i + 1])
+                }
+                i = i + 2
+            } else {
+                throw "missing value for " + args[i]
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    make id = headSnapshot()
+    if len(id) == 0 {
+        print("no snapshots yet")
+        return
+    }
+    make count = 0
+    while len(id) > 0 && count < limit {
+        make s = loadSnapshot(id)
+        if oneline {
+            print(id[:7] + " " + str(s["message"]))
+        } else {
+            print("snapshot " + id)
+            print("Branch: " + str(s["branch"]))
+            print("Time: " + str(s["time"]))
+            print("")
+            print("    " + str(s["message"]))
+            print("")
+        }
+        id = str(s["parent"])
+        count = count + 1
+    }
+}
+
+fn cmdShow(args) {
+    requireRepo()
+    make rev = "HEAD"
+    if len(args) > 0 {
+        rev = args[0]
+    }
+    make id = resolveRev(rev)
+    make s = loadSnapshot(id)
+    print("snapshot " + id)
+    print("Branch: " + str(s["branch"]))
+    print("Parent: " + str(s["parent"]))
+    print("Time: " + str(s["time"]))
+    print("Message: " + str(s["message"]))
+    print("Files:")
+    make files = s["files"]
+    for rel in sortStrings(keys(files)) {
+        print("  " + rel + "  " + str(files[rel])[:10])
+    }
+}
+
+fn cmdFiles(args) {
+    requireRepo()
+    make rev = "HEAD"
+    if len(args) > 0 {
+        rev = args[0]
+    }
+    make id = resolveRev(rev)
+    make s = loadSnapshot(id)
+    make files = s["files"]
+    for rel in sortStrings(keys(files)) {
+        print(rel)
+    }
+}
+
+// ── diff ─────────────────────────────────────────────────
+
+fn isTextPath(path) {
+    make low = str(path).lower()
+    make base = fs.base(low)
+    if base == "makefile" || base == "license" || base == "readme" || base == "dockerfile" || base == ".gitignore" || base == ".gitattributes" || base == "changelog" {
+        return true
+    }
+    make exts = [".chpp", ".md", ".txt", ".json", ".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".c", ".h", ".cpp", ".hpp", ".go", ".py", ".rs", ".java", ".cs", ".xml", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".csv", ".svg", ".sh", ".bat", ".cmd", ".ps1", ".env", ".sum", ".mod"]
+    for ext in exts {
+        if len(low) >= len(ext) && low[len(low) - len(ext):] == ext {
+            return true
+        }
+    }
+    return false
+}
+
+fn splitLines(text) {
+    make s = str(text)
+    if len(s) == 0 {
+        return []
+    }
+    make lines = s.split("\n")
+    if len(lines) > 0 && lines[len(lines) - 1] == "" {
+        make out = []
+        make i = 0
+        while i < len(lines) - 1 {
+            out.push(lines[i])
+            i = i + 1
+        }
+        return out
+    }
+    return lines
+}
+
+fn diffText(oldText, newText) {
+    make a = splitLines(oldText)
+    make b = splitLines(newText)
+    make p = 0
+    while p < len(a) && p < len(b) && a[p] == b[p] {
+        p = p + 1
+    }
+    make ea = len(a)
+    make eb = len(b)
+    while ea > p && eb > p && a[ea - 1] == b[eb - 1] {
+        ea = ea - 1
+        eb = eb - 1
+    }
+    make i = p
+    while i < ea {
+        print("-" + a[i])
+        i = i + 1
+    }
+    i = p
+    while i < eb {
+        print("+" + b[i])
+        i = i + 1
+    }
+}
+
+fn diffOne(rel, ha, hb, oldWork, newWork) {
+    if ha != nil && hb != nil && str(ha) == str(hb) {
+        return false
+    }
+    if ha == nil && hb == nil {
+        return false
+    }
+    print("diff --git a/" + rel + " b/" + rel)
+    make aLabel = "a/" + rel
+    make bLabel = "b/" + rel
+    if ha == nil {
+        aLabel = "/dev/null"
+        print("new file mode 100644")
+    }
+    if hb == nil {
+        bLabel = "/dev/null"
+        print("deleted file mode 100644")
+    }
+    if isTextPath(rel) {
+        print("--- " + aLabel)
+        print("+++ " + bLabel)
+        make oldText = ""
+        make newText = ""
+        if ha != nil {
+            if oldWork {
+                oldText = fs.read(fs.join(os.cwd(), rel))
+            } else {
+                oldText = objectText(str(ha))
+            }
+        }
+        if hb != nil {
+            if newWork {
+                newText = fs.read(fs.join(os.cwd(), rel))
+            } else {
+                newText = objectText(str(hb))
+            }
+        }
+        diffText(oldText, newText)
+    } else {
+        print("Binary files " + aLabel + " and " + bLabel + " differ")
+    }
+    return true
+}
+
+fn cmdDiff(args) {
+    requireRepo()
+    if len(args) >= 2 {
+        make oldId = resolveRev(args[0])
+        make newId = resolveRev(args[1])
+        make oldFiles = loadSnapshot(oldId)["files"]
+        make newFiles = loadSnapshot(newId)["files"]
+        make names = []
+        for rel in keys(oldFiles) {
+            names.push(rel)
+        }
+        for rel in keys(newFiles) {
+            if oldFiles[rel] == nil {
+                names.push(rel)
+            }
+        }
+        make count = 0
+        for rel in sortStrings(names) {
+            if diffOne(rel, oldFiles[rel], newFiles[rel], false, false) {
+                count = count + 1
+            }
+        }
+        if count == 0 {
+            print("no changes")
+        }
+        return
+    }
+    make oldFiles = emptyMap()
+    make oldId = headSnapshot()
+    if len(args) == 1 {
+        oldId = resolveRev(args[0])
+    }
+    if len(oldId) > 0 {
+        oldFiles = loadSnapshot(oldId)["files"]
+    }
+    make newFiles = emptyMap()
+    for rel in scanFiles() {
+        newFiles[rel] = hashOfFile(fs.join(os.cwd(), rel))
+    }
+    make names = []
+    for rel in keys(oldFiles) {
+        names.push(rel)
+    }
+    for rel in keys(newFiles) {
+        if oldFiles[rel] == nil {
+            names.push(rel)
+        }
+    }
+    make count = 0
+    for rel in sortStrings(names) {
+        if diffOne(rel, oldFiles[rel], newFiles[rel], false, true) {
+            count = count + 1
+        }
+    }
+    if count == 0 {
+        print("no changes")
+    }
+}
+
+// ── checkout / branch ────────────────────────────────────
+
+fn restoreSnapshot(id) {
+    make target = loadSnapshot(id)
+    make targetFiles = target["files"]
+    make curId = headSnapshot()
+    make curFiles = emptyMap()
+    if len(curId) > 0 {
+        curFiles = loadSnapshot(curId)["files"]
+    }
+    for rel in keys(curFiles) {
+        if targetFiles[rel] == nil {
+            make full = fs.join(os.cwd(), rel)
+            if fs.exists(full) && !fs.isDir(full) {
+                fs.remove(full)
+            }
+        }
+    }
+    for rel in keys(targetFiles) {
+        make full = fs.join(os.cwd(), rel)
+        make h = str(targetFiles[rel])
+        make need = true
+        if fs.exists(full) && !fs.isDir(full) {
+            try {
+                if hashOfFile(full) == h {
+                    need = false
+                }
+            } catch (e) {
+                need = true
+            }
+        }
+        if need {
+            fs.mkdir(fs.dir(full))
+            fs.write(full, fs.read(objectPath(h)))
+        }
+    }
+}
+
+fn cmdCheckout(args) {
+    requireRepo()
+    if len(args) == 0 {
+        throw "usage: tgit checkout <branch|snapshot> | tgit checkout -b <branch> [start]"
+    }
+    if args[0] == "-b" {
+        if len(args) < 2 {
+            throw "usage: tgit checkout -b <branch> [start]"
+        }
+        make newBranch = args[1]
+        if !validBranchName(newBranch) {
+            throw "invalid branch name: " + newBranch
+        }
+        if len(branchSnapshot(newBranch)) > 0 {
+            throw "branch already exists: " + newBranch
+        }
+        make start = "HEAD"
+        if len(args) >= 3 {
+            start = args[2]
+        }
+        make startId = resolveRev(start)
+        fs.mkdir(fs.join(repoRoot(), "refs", "heads"))
+        fs.write(refPath(newBranch), startId + "\n")
+        restoreSnapshot(startId)
+        setHeadBranch(newBranch)
+        print("Switched to a new branch '" + newBranch + "'")
+        return
+    }
+    make target = args[0]
+    make b = ""
+    if validBranchName(target) {
+        b = branchSnapshot(target)
+    }
+    if len(b) > 0 {
+        restoreSnapshot(b)
+        setHeadBranch(target)
+        print("Switched to branch '" + target + "'")
+    } else {
+        make id = resolveRev(target)
+        restoreSnapshot(id)
+        setHeadDetached(id)
+        print("HEAD is now at " + id[:7] + " " + str(loadSnapshot(id)["message"]))
+    }
+}
+
+fn cmdBranch(args) {
+    requireRepo()
+    make cur = currentBranch()
+    make names = []
+    make dir = fs.join(repoRoot(), "refs", "heads")
+    if fs.exists(dir) {
+        names = sortStrings(fs.list(dir))
+    }
+    if len(args) == 0 {
+        if len(names) == 0 {
+            print("no branches yet")
+            return
+        }
+        for n in names {
+            if str(n) == cur {
+                print("* " + n)
+            } else {
+                print("  " + n)
+            }
+        }
+        return
+    }
+    if args[0] == "-d" {
+        if len(args) < 2 {
+            throw "usage: tgit branch -d <name>"
+        }
+        make name = args[1]
+        if name == cur {
+            throw "cannot delete the current branch: " + name
+        }
+        if !fs.exists(refPath(name)) {
+            throw "branch not found: " + name
+        }
+        fs.remove(refPath(name))
+        print("Deleted branch " + name)
+        return
+    }
+    make name = args[0]
+    if !validBranchName(name) {
+        throw "invalid branch name: " + name
+    }
+    if len(branchSnapshot(name)) > 0 {
+        throw "branch already exists: " + name
+    }
+    make head = headSnapshot()
+    if len(head) == 0 {
+        throw "no snapshots yet"
+    }
+    fs.write(refPath(name), head + "\n")
+    print("Created branch " + name + " at " + head[:7])
+}
+
+// ── clone（GitHub 仓库或归档 URL；可走 gh-proxy） ─────────
+
+fn cmdClone(args) {
+    make url = ""
+    make dest = ""
+    make branch = ""
+    make i = 0
+    while i < len(args) {
+        make a = args[i]
+        if a == "--branch" || a == "-b" {
+            if i + 1 < len(args) {
+                branch = args[i + 1]
+                i = i + 2
+            } else {
+                throw "missing value for --branch"
+            }
+        } else if url == "" {
+            url = a
+            i = i + 1
+        } else if dest == "" {
+            dest = a
+            i = i + 1
+        } else {
+            throw "unexpected argument: " + a
+        }
+    }
+    if url == "" {
+        throw "usage: tgit clone <url> [dir] [--branch <name>]"
+    }
+    if dest == "" {
+        dest = defaultCloneDir(url)
+    }
+    make parts = parseGithubRepo(url)
+    make owner = str(parts["owner"])
+    make repo = str(parts["repo"])
+    if fs.exists(dest) {
+        if len(fs.list(dest)) > 0 {
+            throw "destination exists and is not empty: " + dest
+        }
+    } else {
+        fs.mkdir(dest)
+    }
+    make cfg = loadConfig()
+    make apiBase = apiBaseUrl()
+    make meta = fetchJson(apiBase + "/repos/" + owner + "/" + repo, cfg)
+    make branchName = branch
+    if len(branchName) == 0 {
+        branchName = str(meta["default_branch"])
+    }
+    if len(branchName) == 0 {
+        branchName = "main"
+    }
+    make treeUrl = apiBase + "/repos/" + owner + "/" + repo + "/git/trees/" + branchName + "?recursive=1"
+    make treeData = fetchJson(treeUrl, cfg)
+    if treeData["truncated"] == true {
+        throw "GitHub tree is truncated; clone a smaller repository"
+    }
+    make entries = treeData["tree"]
+    if type(entries) != "ARRAY" {
+        throw "GitHub tree response is missing tree"
+    }
+    make rawBase = rawBaseUrl()
+    make count = 0
+    for item in entries {
+        if type(item) == "HASH" {
+            if str(item["type"]) == "blob" {
+                make rel = str(item["path"])
+                if !validRelPath(rel) {
+                    throw "unsafe path in repository: " + rel
+                }
+                make full = fs.join(dest, rel)
+                fs.mkdir(fs.dir(full))
+                make rawUrl = rawBase + "/" + owner + "/" + repo + "/" + branchName + "/" + rel
+                requests.download(applyProxy(rawUrl, cfg), full)
+                count = count + 1
+            }
+        }
+    }
+    os.chdir(dest)
+    initRepo()
+    createSnapshot("clone " + url + " (" + branchName + ")")
+    print("Cloned " + url + " into " + dest + " (" + str(count) + " files)")
+}
+
+// ── 帮助与入口 ────────────────────────────────────────────
+
+fn usage() {
+    print("tgit " + VERSION + " — tiny version control for Chronospp")
+    print("")
+    print("Usage:")
+    print("  tgit init")
+    print("  tgit status")
+    print("  tgit snapshot [-m message]    (alias: commit)")
+    print("  tgit log [--oneline] [-n N]")
+    print("  tgit diff [rev] [rev2]")
+    print("  tgit checkout <branch|snapshot>")
+    print("  tgit checkout -b <branch> [start]")
+    print("  tgit branch [name | -d name]")
+    print("  tgit show [rev]")
+    print("  tgit files [rev]")
+    print("  tgit clone <github-url> [dir] [--branch <name>]")
+    print("  tgit --enable-proxy | --disable-proxy | --proxy-status")
+    print("  tgit --resolve-url <url>")
+    print("  tgit --version")
+}
+
+fn main(args) {
+    if len(args) == 0 {
+        usage()
+        return
+    }
+    make cmd = args[0]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        usage()
+        return
+    }
+    if cmd == "--version" || cmd == "-v" || cmd == "version" {
+        print("tgit " + VERSION)
+        return
+    }
+    if cmd == "--enable-proxy" {
+        cmdEnableProxy()
+        return
+    }
+    if cmd == "--disable-proxy" {
+        cmdDisableProxy()
+        return
+    }
+    if cmd == "--proxy-status" {
+        cmdProxyStatus()
+        return
+    }
+    if cmd == "--resolve-url" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdResolveUrl(rest)
+        return
+    }
+    if cmd == "init" {
+        initRepo()
+        return
+    }
+    if cmd == "status" {
+        cmdStatus()
+        return
+    }
+    if cmd == "snapshot" || cmd == "commit" {
+        make msg = "snapshot"
+        if len(args) >= 2 {
+            if args[1] == "-m" && len(args) >= 3 {
+                msg = args[2]
+            } else {
+                msg = args[1]
+            }
+        }
+        createSnapshot(msg)
+        return
+    }
+    if cmd == "log" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdLog(rest)
+        return
+    }
+    if cmd == "diff" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdDiff(rest)
+        return
+    }
+    if cmd == "checkout" || cmd == "switch" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdCheckout(rest)
+        return
+    }
+    if cmd == "branch" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdBranch(rest)
+        return
+    }
+    if cmd == "show" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdShow(rest)
+        return
+    }
+    if cmd == "files" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdFiles(rest)
+        return
+    }
+    if cmd == "clone" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdClone(rest)
+        return
+    }
+    throw "unknown command: " + cmd + " (run 'tgit --help')"
+}
+
+main(cliArgs())
