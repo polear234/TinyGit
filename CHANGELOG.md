@@ -2,6 +2,7 @@
 
 ## 0.4.0
 
+- 发布流水线：新增 GitHub Actions Release 工作流，tag 推送时构建 Windows amd64 `tgit.exe` 与 MSI（自动写 PATH）、Linux amd64/arm64 `tgit` 二进制、deb（命令安装到 `/usr/local/bin/tgit`）与 tar.gz；Windows/Linux 均运行 CBE 与解释器 smoke。
 - 新增 `tgit merge <branch|rev>`：支持已是最新、快进合并、文件级三方合并与合并提交。
 - 三方合并基于最近公共祖先，按文件哈希比较本地/远端相对基线的变化；只改一边的文件采用改动方，新增/删除同理；两边改成相同内容直接采用。
 - 冲突检测：两边把同一文件改成不同内容（含新增/删除与修改冲突）时列出 `conflict: <path>` 并报 `merge conflict: N file(s)`，不修改工作区与分支引用。

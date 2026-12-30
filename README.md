@@ -31,7 +31,7 @@ TinyGit（命令行 `tgit`）是一个内容寻址的快照版本控制工具。
 
 ## Usage
 
-Windows 预编译版直接运行 `tgit.exe`；解释器模式需要先安装 [Chronospp](https://github.com/polear234/chronospp) 的 `chpp`：
+Releases 提供 Windows `tgit.exe`、Windows MSI（自动写 PATH）与 Linux amd64/arm64 的 `.deb`（`tgit` 命令安装到 `/usr/local/bin`，已在 PATH）和 `.tar.gz`；解释器模式需要先安装 [Chronospp](https://github.com/polear234/chronospp) 的 `chpp`：
 
 ```powershell
 # 初始化当前目录
@@ -114,6 +114,8 @@ TGIT_MODE=interpreter node tests/smoke.mjs
 node tests/bench.mjs
 ```
 
+发布由 GitHub Actions 在 tag 推送时构建：Windows job 生成 `tgit.exe`、`tgit-<版本>-windows-amd64.msi` 与 portable `.zip`，Linux job 在 amd64/arm64 runner 上生成 `tgit_<版本>_amd64.deb` / `_arm64.deb`、`tgit-<版本>-linux-<arch>.tar.gz` 与独立二进制；两个平台都会跑 CBE 和解释器 smoke。
+
 `tests/smoke.mjs` 使用本地 HTTP 服务器模拟 GitHub API 与 raw 下载，覆盖 init/status/snapshot/log/show/files/diff/compare/branch/checkout/分离 HEAD/合并（快进、三方合并、冲突）/错误路径/代理开关/克隆，以及根目录 `.gitignore` 的模式、取反、锚定、目录和 `**` 匹配；不访问真实网络。
 
 ### Performance
@@ -137,7 +139,7 @@ node tests/bench.mjs
 - `compare` 的文本行数统计同样基于公共前后缀裁剪，不计算最小编辑距离；二进制文件标记为 `(binary)`，只比较快照/分支，不直接比较工作区（用 `diff`）。
 - `merge` 是文件级三方合并：同一文件两边都修改（即使修改不同行）一律视为冲突，不提供行级自动合并或 `merge --abort`；冲突时直接失败，工作区和分支引用保持原样。
 - 合并提交记录 `parent`（当前分支旧快照）与 `mergeParent`（被合并快照），`show` 会显示 `Merge:`；`log` 只沿第一父快照回溯历史。
-- 当前仓库附带的是 Windows `tgit.exe`；Linux 需要用 `chpp cbe tgit.chpp -o tgit` 自行构建（参数读取走 `/proc/self/cmdline`）。
+- 当前仓库仍附带 Windows `tgit.exe`；Linux 请用 Releases 的 `.deb` / `.tar.gz`，或自行执行 `chpp cbe tgit.chpp -o tgit`（参数读取走 `/proc/self/cmdline`）。
 
 ## License
 
