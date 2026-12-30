@@ -321,6 +321,7 @@ try {
   assert(ignoreDiff.includes("diff --git a/important.log b/important.log") && !ignoreDiff.includes("app.log"), "ignored file leaked into diff:\n" + ignoreDiff);
 
   // File-level three-way merge, conflict detection, fast-forward and up-to-date.
+  // 别把 merge 的断言改成只看退出码：冲突时不能动工作区和 ref，这才是重点。
   const mergeRepo = path.join(tmpRoot, "merge-repo");
   const mw = (rel, text) => {
     const p = path.join(mergeRepo, rel);
@@ -355,6 +356,7 @@ try {
   const mergeShow = ok(await run(["show", "HEAD"], { cwd: mergeRepo }), "show merge snapshot");
   assert(mergeShow.includes("Merge: " + mergeSnap.mergeParent) && mergeShow.includes("merge feature into main"), "merge show output mismatch:\n" + mergeShow);
   // Conflict: both sides change shared.txt differently; no ref/worktree change.
+  // 这里以前翻过车——两边都改同一个文件就报冲突，别再偷偷做行级合并了。
   ok(await run(["checkout", "-b", "side"], { cwd: mergeRepo }), "merge checkout side");
   mw("shared.txt", "side\n");
   ok(await run(["snapshot", "-m", "side work"], { cwd: mergeRepo }), "merge side snapshot");

@@ -12,6 +12,9 @@
 //   objects/<前两位>/<hash> 按 SHA-256 内容寻址的文件对象（只存一份）
 //
 // 全局配置：~/.tgit/config.json（proxy / proxy_base）
+//
+// clone 走 GitHub API 下载文件，不是真 git——CBE 里起外部进程会被拒，
+// 别想着在这调 git/tar。只读根目录 .gitignore，子目录里的不管。
 
 import "os"
 import "fs"
@@ -208,6 +211,8 @@ fn applyProxy(url, cfg) {
 }
 
 fn parseGithubRepo(input) {
+    // GitHub 的 URL 真是五花八门：带不带 https、带不带 .git、末尾斜杠、
+    // 甚至直接写 owner/repo。这里只求把 owner/repo 拆出来，别的不管。
     make u = str(input).trim()
     if u.indexOf("https://") != 0 && u.indexOf("http://") != 0 {
         if u.indexOf("github.com/") != 0 {
@@ -245,6 +250,7 @@ fn parseGithubRepo(input) {
 }
 
 fn apiBaseUrl() {
+    // 测试要用本地假 GitHub，所以基地址能用环境变量改；线上没人会动这个吧。
     make b = os.getenv("TGIT_API_BASE").trim()
     if len(b) == 0 {
         b = "https://api.github.com"
@@ -545,8 +551,9 @@ fn ignoredFile(name) {
     return low == ".ds_store" || low == "thumbs.db"
 }
 
-// 根目录 .gitignore 的简化实现：支持 # 注释、空行、! 取反、前导 / 锚定、
-// 尾部 / 仅目录、*、**、?；不读取子目录里的 .gitignore，也不解析转义字符。
+// 根目录 .gitignore 的简化版：支持 # 注释、空行、! 取反、前导 / 锚定、
+// 尾部 / 仅目录、*、**、?。不读子目录里的 .gitignore，也不解析转义和字符类，
+// 比如 [a-z] 这种会被当普通字符。够用了，真要完整语法去用 git 吧。
 fn globFrom(pat, pi, text, ti) {
     if pi >= len(pat) {
         return ti >= len(text)
@@ -945,6 +952,8 @@ fn splitLines(text) {
 }
 
 fn diffText(oldText, newText) {
+    // 只砍掉公共前后缀，中间整段删/加，不是 LCS。别指望跟 git diff 一样聪明；
+    // 好处是长文件不会 O(n*m) 卡死，快照间看个大概足够。
     make a = splitLines(oldText)
     make b = splitLines(newText)
     make p = 0
@@ -1073,6 +1082,7 @@ fn cmdDiff(args) {
 }
 
 fn lineStats(oldText, newText) {
+    // 跟 diffText 一样的简化逻辑，只是不打印，只数行数。
     make a = splitLines(oldText)
     make b = splitLines(newText)
     make p = 0
@@ -1289,6 +1299,8 @@ fn cmdMerge(args) {
     }
     make merged = emptyMap()
     make conflicts = []
+    // 文件级三方合并：只改一边的直接拿过来，两边改同一个文件就报冲突。
+    // 行级合并没做，冲突文件这里故意不碰工作区，留给用户自己看。
     for rel in sortStrings(names) {
         make baseH = baseFiles[rel]
         make localH = localFiles[rel]
@@ -1508,6 +1520,8 @@ fn cmdClone(args) {
     }
     make cfg = loadConfig()
     make apiBase = apiBaseUrl()
+    // 本来想直接调 git/tar，但 CBE 的 os.run 在 Windows 上被 _spawnvp 拒了
+    // （permission denied），只能自己走 API。树太大 GitHub 会 truncated，认栽报错。
     make meta = fetchJson(apiBase + "/repos/" + owner + "/" + repo, cfg)
     make branchName = branch
     if len(branchName) == 0 {
