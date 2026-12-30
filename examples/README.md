@@ -1,4 +1,4 @@
-# tgit examples
+# TinyGit examples
 
 在任意空目录执行（Windows 用 `tgit.exe`，Linux 用自行编译的 `tgit`）：
 

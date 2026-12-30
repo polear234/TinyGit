@@ -1,4 +1,4 @@
-// tgit —— tinygit：Chronospp 的内容寻址快照版本控制
+// TinyGit (tgit) —— Chronospp 的内容寻址快照版本控制
 //
 // 运行：
 //   chpp run tgit.chpp <command> ...
@@ -20,7 +20,7 @@ import "crypto"
 import "ffi"
 import "requests"
 
-const VERSION = "0.1.0"
+const VERSION = "0.4.0"
 const DEFAULT_BRANCH = "main"
 const MAX_FILE_BYTES = 16777216
 const DEFAULT_PROXY_BASE = "https://gh-proxy.com/"
@@ -545,7 +545,128 @@ fn ignoredFile(name) {
     return low == ".ds_store" || low == "thumbs.db"
 }
 
-fn walkWork(dir, rel, out) {
+// 根目录 .gitignore 的简化实现：支持 # 注释、空行、! 取反、前导 / 锚定、
+// 尾部 / 仅目录、*、**、?；不读取子目录里的 .gitignore，也不解析转义字符。
+fn globFrom(pat, pi, text, ti) {
+    if pi >= len(pat) {
+        return ti >= len(text)
+    }
+    make ch = pat[pi]
+    if ch == "*" {
+        make next = pi + 1
+        make doubleStar = false
+        if next < len(pat) && pat[next] == "*" {
+            doubleStar = true
+            next = next + 1
+        }
+        if doubleStar && next < len(pat) && pat[next] == "/" {
+            if globFrom(pat, next + 1, text, ti) {
+                return true
+            }
+            make s = ti
+            while s < len(text) {
+                if text[s] == "/" && globFrom(pat, next + 1, text, s + 1) {
+                    return true
+                }
+                s = s + 1
+            }
+            return false
+        }
+        if globFrom(pat, next, text, ti) {
+            return true
+        }
+        make k = ti
+        while k < len(text) {
+            if !doubleStar && text[k] == "/" {
+                return false
+            }
+            if globFrom(pat, next, text, k + 1) {
+                return true
+            }
+            k = k + 1
+        }
+        return false
+    }
+    if ch == "?" {
+        if ti >= len(text) || text[ti] == "/" {
+            return false
+        }
+        return globFrom(pat, pi + 1, text, ti + 1)
+    }
+    if ti >= len(text) || text[ti] != ch {
+        return false
+    }
+    return globFrom(pat, pi + 1, text, ti + 1)
+}
+
+fn globMatch(pattern, text) {
+    return globFrom(str(pattern), 0, str(text), 0)
+}
+
+fn loadIgnoreRules() {
+    make rules = []
+    make p = fs.join(os.cwd(), ".gitignore")
+    if !fs.exists(p) || fs.isDir(p) {
+        return rules
+    }
+    make raw = ""
+    try {
+        raw = fs.read(p)
+    } catch (e) {
+        return rules
+    }
+    for line in raw.split("\n") {
+        make text = str(line).trim()
+        if len(text) > 0 && text[0] != "#" {
+            make neg = false
+            if text[0] == "!" {
+                neg = true
+                text = text[1:]
+            }
+            make dirOnly = false
+            if len(text) > 0 && text[len(text) - 1] == "/" {
+                dirOnly = true
+                text = text[:len(text) - 1]
+            }
+            make anchored = false
+            if len(text) > 0 && text[0] == "/" {
+                anchored = true
+                text = text[1:]
+            }
+            if len(text) > 0 {
+                rules.push({
+                    "pattern": text,
+                    "neg": neg,
+                    "dirOnly": dirOnly,
+                    "anchored": anchored,
+                    "hasSlash": text.contains("/")
+                })
+            }
+        }
+    }
+    return rules
+}
+
+fn ignoreMatches(rules, rel, isDir) {
+    make ignored = false
+    make base = fs.base(rel)
+    for r in rules {
+        make matched = false
+        if !r["dirOnly"] || isDir {
+            if r["anchored"] || r["hasSlash"] {
+                matched = globMatch(r["pattern"], rel)
+            } else {
+                matched = globMatch(r["pattern"], base)
+            }
+        }
+        if matched {
+            ignored = !r["neg"]
+        }
+    }
+    return ignored
+}
+
+fn walkWork(dir, rel, out, rules) {
     make names = fs.list(dir)
     for name in names {
         make low = str(name).lower()
@@ -555,10 +676,10 @@ fn walkWork(dir, rel, out) {
         }
         make full = fs.join(dir, name)
         if fs.isDir(full) {
-            if !ignoredDir(low) {
-                walkWork(full, childRel, out)
+            if !ignoredDir(low) && !ignoreMatches(rules, childRel, true) {
+                walkWork(full, childRel, out, rules)
             }
-        } else if !ignoredFile(low) {
+        } else if !ignoredFile(low) && !ignoreMatches(rules, childRel, false) {
             make sz = 0
             try {
                 sz = fs.size(full)
@@ -576,7 +697,7 @@ fn walkWork(dir, rel, out) {
 
 fn scanFiles() {
     make files = []
-    walkWork(os.cwd(), "", files)
+    walkWork(os.cwd(), "", files, loadIgnoreRules())
     return sortStrings(files)
 }
 
@@ -762,6 +883,9 @@ fn cmdShow(args) {
     print("snapshot " + id)
     print("Branch: " + str(s["branch"]))
     print("Parent: " + str(s["parent"]))
+    if s["mergeParent"] != nil {
+        print("Merge: " + str(s["mergeParent"]))
+    }
     print("Time: " + str(s["time"]))
     print("Message: " + str(s["message"]))
     print("Files:")
@@ -946,6 +1070,263 @@ fn cmdDiff(args) {
     if count == 0 {
         print("no changes")
     }
+}
+
+fn lineStats(oldText, newText) {
+    make a = splitLines(oldText)
+    make b = splitLines(newText)
+    make p = 0
+    while p < len(a) && p < len(b) && a[p] == b[p] {
+        p = p + 1
+    }
+    make ea = len(a)
+    make eb = len(b)
+    while ea > p && eb > p && a[ea - 1] == b[eb - 1] {
+        ea = ea - 1
+        eb = eb - 1
+    }
+    return [ea - p, eb - p]
+}
+
+fn cmdCompare(args) {
+    requireRepo()
+    if len(args) < 1 || len(args) > 2 {
+        throw "usage: tgit compare <revA> [revB]"
+    }
+    make revA = str(args[0])
+    make revB = "HEAD"
+    if len(args) == 2 {
+        revB = str(args[1])
+    }
+    make idA = resolveRev(revA)
+    make idB = resolveRev(revB)
+    make oldFiles = loadSnapshot(idA)["files"]
+    make newFiles = loadSnapshot(idB)["files"]
+    make names = []
+    for rel in keys(oldFiles) {
+        names.push(rel)
+    }
+    for rel in keys(newFiles) {
+        if oldFiles[rel] == nil {
+            names.push(rel)
+        }
+    }
+    make added = []
+    make removed = []
+    make modified = []
+    for rel in sortStrings(names) {
+        make ha = oldFiles[rel]
+        make hb = newFiles[rel]
+        make changed = true
+        if ha != nil && hb != nil && str(ha) == str(hb) {
+            changed = false
+        }
+        if ha == nil && hb == nil {
+            changed = false
+        }
+        if changed {
+            if ha == nil {
+                if isTextPath(rel) {
+                    make st = lineStats("", objectText(str(hb)))
+                    added.push("  added: " + rel + " (+" + str(st[1]) + ")")
+                } else {
+                    added.push("  added: " + rel + " (binary)")
+                }
+            } else if hb == nil {
+                if isTextPath(rel) {
+                    make st = lineStats(objectText(str(ha)), "")
+                    removed.push("  removed: " + rel + " (-" + str(st[0]) + ")")
+                } else {
+                    removed.push("  removed: " + rel + " (binary)")
+                }
+            } else {
+                if isTextPath(rel) {
+                    make st = lineStats(objectText(str(ha)), objectText(str(hb)))
+                    modified.push("  modified: " + rel + " (+" + str(st[1]) + "/-" + str(st[0]) + ")")
+                } else {
+                    modified.push("  modified: " + rel + " (binary)")
+                }
+            }
+        }
+    }
+    print("compare " + revA + " (" + idA[:7] + ") -> " + revB + " (" + idB[:7] + ")")
+    if len(added) + len(removed) + len(modified) == 0 {
+        print("no changes")
+        return
+    }
+    for line in added {
+        print(line)
+    }
+    for line in removed {
+        print(line)
+    }
+    for line in modified {
+        print(line)
+    }
+    print(str(len(added)) + " added, " + str(len(removed)) + " removed, " + str(len(modified)) + " modified")
+}
+
+fn sameHash(a, b) {
+    if a == nil && b == nil {
+        return true
+    }
+    if a == nil || b == nil {
+        return false
+    }
+    return str(a) == str(b)
+}
+
+fn chainContains(startId, targetId) {
+    make cur = str(startId)
+    while len(cur) > 0 {
+        if cur == str(targetId) {
+            return true
+        }
+        make s = loadSnapshot(cur)
+        if s["parent"] == nil {
+            cur = ""
+        } else {
+            cur = str(s["parent"])
+        }
+    }
+    return false
+}
+
+fn findMergeBase(aId, bId) {
+    make seen = emptyMap()
+    make cur = str(aId)
+    while len(cur) > 0 {
+        seen[cur] = true
+        make s = loadSnapshot(cur)
+        if s["parent"] == nil {
+            cur = ""
+        } else {
+            cur = str(s["parent"])
+        }
+    }
+    cur = str(bId)
+    while len(cur) > 0 {
+        if seen[cur] != nil {
+            return cur
+        }
+        make s2 = loadSnapshot(cur)
+        if s2["parent"] == nil {
+            cur = ""
+        } else {
+            cur = str(s2["parent"])
+        }
+    }
+    return ""
+}
+
+fn createMergeSnapshot(branch, message, filesMap, parentId, mergeParentId) {
+    make timeText = str(now())
+    make canonParts = []
+    for rel in sortStrings(keys(filesMap)) {
+        canonParts.push(rel + ":" + str(filesMap[rel]) + "\n")
+    }
+    make canon = "branch=" + branch + "\nparent=" + parentId + "\nmerge=" + mergeParentId + "\nmessage=" + message + "\ntime=" + timeText + "\n" + canonParts.join("")
+    make id = crypto.sha256(canon)
+    make snap = {
+        "id": id,
+        "parent": parentId,
+        "mergeParent": mergeParentId,
+        "branch": branch,
+        "message": message,
+        "time": timeText,
+        "files": filesMap
+    }
+    fs.mkdir(snapshotDir())
+    fs.write(snapshotPath(id), json.stringify(snap) + "\n")
+    return id
+}
+
+fn cmdMerge(args) {
+    requireRepo()
+    if len(args) != 1 {
+        throw "usage: tgit merge <branch|rev>"
+    }
+    make targetName = str(args[0])
+    make curBranch = currentBranch()
+    if curBranch == "detached" {
+        throw "detached HEAD: checkout a branch before merging"
+    }
+    make curId = headSnapshot()
+    if len(curId) == 0 {
+        throw "no snapshots yet"
+    }
+    make targetId = resolveRev(targetName)
+    if targetId == curId || chainContains(curId, targetId) {
+        print("Already up to date.")
+        return
+    }
+    if chainContains(targetId, curId) {
+        restoreSnapshot(targetId)
+        fs.write(refPath(curBranch), targetId + "\n")
+        print("Fast-forward " + targetName + " -> " + targetId[:7])
+        return
+    }
+    make baseId = findMergeBase(curId, targetId)
+    if len(baseId) == 0 {
+        throw "no common ancestor"
+    }
+    make baseFiles = loadSnapshot(baseId)["files"]
+    make localFiles = loadSnapshot(curId)["files"]
+    make remoteFiles = loadSnapshot(targetId)["files"]
+    make names = []
+    for rel in keys(baseFiles) {
+        names.push(rel)
+    }
+    for rel in keys(localFiles) {
+        if baseFiles[rel] == nil {
+            names.push(rel)
+        }
+    }
+    for rel in keys(remoteFiles) {
+        if baseFiles[rel] == nil && localFiles[rel] == nil {
+            names.push(rel)
+        }
+    }
+    make merged = emptyMap()
+    make conflicts = []
+    for rel in sortStrings(names) {
+        make baseH = baseFiles[rel]
+        make localH = localFiles[rel]
+        make remoteH = remoteFiles[rel]
+        make localChanged = !sameHash(localH, baseH)
+        make remoteChanged = !sameHash(remoteH, baseH)
+        if localChanged && remoteChanged {
+            if sameHash(localH, remoteH) {
+                if localH != nil {
+                    merged[rel] = localH
+                }
+            } else {
+                conflicts.push(rel)
+            }
+        } else if localChanged {
+            if localH != nil {
+                merged[rel] = localH
+            }
+        } else if remoteChanged {
+            if remoteH != nil {
+                merged[rel] = remoteH
+            }
+        } else {
+            if localH != nil {
+                merged[rel] = localH
+            }
+        }
+    }
+    if len(conflicts) > 0 {
+        for rel in conflicts {
+            print("  conflict: " + rel)
+        }
+        throw "merge conflict: " + str(len(conflicts)) + " file(s)"
+    }
+    make mergeId = createMergeSnapshot(curBranch, "merge " + targetName + " into " + curBranch, merged, curId, targetId)
+    restoreSnapshot(mergeId)
+    fs.write(refPath(curBranch), mergeId + "\n")
+    print("Merged " + targetName + " into " + curBranch + " (merge commit " + mergeId[:7] + ")")
 }
 
 // ── checkout / branch ────────────────────────────────────
@@ -1178,12 +1559,15 @@ fn usage() {
     print("  tgit snapshot [-m message]    (alias: commit)")
     print("  tgit log [--oneline] [-n N]")
     print("  tgit diff [rev] [rev2]")
+    print("  tgit compare <revA> [revB]")
+    print("  tgit merge <branch|rev>")
     print("  tgit checkout <branch|snapshot>")
     print("  tgit checkout -b <branch> [start]")
     print("  tgit branch [name | -d name]")
     print("  tgit show [rev]")
     print("  tgit files [rev]")
     print("  tgit clone <github-url> [dir] [--branch <name>]")
+    print("  根目录 .gitignore 支持 *、**、?、!、前导 /、尾部 /；子目录 .gitignore 不生效")
     print("  tgit --enable-proxy | --disable-proxy | --proxy-status")
     print("  tgit --resolve-url <url>")
     print("  tgit --version")
@@ -1263,6 +1647,26 @@ fn main(args) {
             i = i + 1
         }
         cmdDiff(rest)
+        return
+    }
+    if cmd == "compare" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdCompare(rest)
+        return
+    }
+    if cmd == "merge" {
+        make rest = []
+        make i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i = i + 1
+        }
+        cmdMerge(rest)
         return
     }
     if cmd == "checkout" || cmd == "switch" {

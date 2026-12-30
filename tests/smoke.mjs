@@ -127,7 +127,7 @@ await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const port = server.address().port;
 
 try {
-  assert(ok(await run(["--version"]), "version").includes("tgit 0.1.0"), "version output mismatch");
+  assert(ok(await run(["--version"]), "version").includes("tgit 0.4.0"), "version output mismatch");
   fail(await run(["status"], { cwd: tmpRoot }), "status outside repo", "not a tgit repository");
 
   ok(await run(["init"], { cwd: repoDir }), "init");
@@ -209,6 +209,20 @@ try {
   diff = ok(await run(["diff", firstId, secondId], { cwd: repoDir }), "diff snapshots");
   assert(diff.includes("diff --git a/a.txt b/a.txt") && diff.includes("+changed"), "snapshot diff mismatch:\n" + diff);
 
+  // Branch / snapshot comparison summary.
+  let compared = ok(await run(["compare", firstId, secondId], { cwd: repoDir }), "compare snapshots");
+  assert(compared.includes("added: new.txt (+1)") && compared.includes("removed: sub/b.txt (-1)"), "compare add/remove mismatch:\n" + compared);
+  assert(compared.includes("modified: a.txt (+1/-0)") && compared.includes("modified: bin.dat (binary)"), "compare modify mismatch:\n" + compared);
+  assert(compared.includes("1 added, 1 removed, 2 modified"), "compare summary mismatch:\n" + compared);
+  compared = ok(await run(["compare", "main", "feature"], { cwd: repoDir }), "compare branches");
+  assert(compared.includes("added: feat.txt (+1)") && compared.includes("1 added, 0 removed, 0 modified"), "compare branch mismatch:\n" + compared);
+  compared = ok(await run(["compare", "feature"], { cwd: repoDir }), "compare default HEAD");
+  assert(compared.includes("removed: feat.txt (-1)") && compared.includes("0 added, 1 removed, 0 modified"), "compare default HEAD mismatch:\n" + compared);
+  compared = ok(await run(["compare", "main", "main"], { cwd: repoDir }), "compare same rev");
+  assert(compared.includes("no changes"), "compare same rev should have no changes:\n" + compared);
+  fail(await run(["compare"], { cwd: repoDir }), "compare missing args", "usage: tgit compare");
+  fail(await run(["compare", "no-such-branch"], { cwd: repoDir }), "compare unknown rev", "unknown revision");
+
   // Detached checkout and recovery.
   ok(await run(["checkout", firstId], { cwd: repoDir }), "detached checkout");
   assert(read("a.txt") === "hello\n", "detached checkout content mismatch");
@@ -255,7 +269,118 @@ try {
   const finalStatus = ok(await run(["--proxy-status"]), "proxy status final");
   assert(finalStatus.includes("gh-proxy acceleration: disabled"), "final proxy status mismatch:\n" + finalStatus);
 
-  console.log(`PASS tgit smoke [${mode}]: version/init/status/snapshot/log/show/files/diff/branch/checkout/detached/errors/proxy-toggle/resolve-url/clone-proxy/clone-direct`);
+  // Root .gitignore support (patterns, negation, directory pruning, anchoring, **).
+  const ignoreRepo = path.join(tmpRoot, "ignore-repo");
+  const iw = (rel, text) => {
+    const p = path.join(ignoreRepo, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, text);
+  };
+  fs.mkdirSync(ignoreRepo, { recursive: true });
+  iw(".gitignore", [
+    "# comments and blank lines",
+    "*.log",
+    "!important.log",
+    "/root-only.txt",
+    "tmp/",
+    "docs/**/draft.md",
+    "secret?.txt",
+    "cache/*",
+    "!cache/keep.txt",
+    "**/*.bak",
+    "!keep.bak",
+    "",
+  ].join("\n"));
+  for (const p of [
+    "app.log", "important.log", "root-only.txt", "sub/root-only.txt",
+    "tmp/x.txt", "sub/tmp/x.txt", "docs/a/draft.md", "docs/b/draft.md",
+    "docs/draft.md", "docs/a/keep.md", "secret1.txt", "secret10.txt",
+    "cache/drop.txt", "cache/keep.txt", "root.bak", "nested/deep/file.bak",
+    "nested/deep/keep.bak", "sub/.gitignore", "sub/nested.tmp",
+  ]) iw(p, "x\n");
+  iw("sub/.gitignore", "*.tmp\n");
+  ok(await run(["init"], { cwd: ignoreRepo }), "init ignore repo");
+  let ignoreStatus = ok(await run(["status"], { cwd: ignoreRepo }), "status ignore rules");
+  const addedLine = (status, p) => status.split(/\r?\n/).some((line) => line.trim() === "added: " + p);
+  for (const p of [".gitignore", "important.log", "secret10.txt", "docs/a/keep.md", "cache/keep.txt", "sub/root-only.txt", "nested/deep/keep.bak", "sub/.gitignore", "sub/nested.tmp"]) {
+    assert(addedLine(ignoreStatus, p), `ignore rule wrongly excluded ${p}:\n` + ignoreStatus);
+  }
+  for (const p of ["app.log", "root-only.txt", "tmp/x.txt", "sub/tmp/x.txt", "docs/a/draft.md", "docs/b/draft.md", "docs/draft.md", "secret1.txt", "cache/drop.txt", "root.bak", "nested/deep/file.bak"]) {
+    assert(!addedLine(ignoreStatus, p), `ignore rule failed to exclude ${p}:\n` + ignoreStatus);
+  }
+  ok(await run(["snapshot", "-m", "ignore rules"], { cwd: ignoreRepo }), "snapshot ignore repo");
+  const ignoreId = fs.readFileSync(path.join(ignoreRepo, ".tgit", "refs", "heads", "main"), "utf8").trim();
+  const ignoreSnap = JSON.parse(fs.readFileSync(path.join(ignoreRepo, ".tgit", "snapshots", ignoreId + ".json"), "utf8"));
+  assert(ignoreSnap.files[".gitignore"] && ignoreSnap.files["important.log"] && ignoreSnap.files["docs/a/keep.md"] && ignoreSnap.files["cache/keep.txt"], "ignore snapshot missing included files");
+  assert(ignoreSnap.files["app.log"] === undefined && ignoreSnap.files["docs/a/draft.md"] === undefined && ignoreSnap.files["secret1.txt"] === undefined, "ignore snapshot contains excluded files");
+  iw("app.log", "changed ignored\n");
+  iw("important.log", "changed tracked\n");
+  ignoreStatus = ok(await run(["status"], { cwd: ignoreRepo }), "status after ignored change");
+  assert(ignoreStatus.includes("modified: important.log") && !ignoreStatus.includes("modified: app.log"), "ignored file should not show as modified:\n" + ignoreStatus);
+  const ignoreDiff = ok(await run(["diff"], { cwd: ignoreRepo }), "diff after ignored change");
+  assert(ignoreDiff.includes("diff --git a/important.log b/important.log") && !ignoreDiff.includes("app.log"), "ignored file leaked into diff:\n" + ignoreDiff);
+
+  // File-level three-way merge, conflict detection, fast-forward and up-to-date.
+  const mergeRepo = path.join(tmpRoot, "merge-repo");
+  const mw = (rel, text) => {
+    const p = path.join(mergeRepo, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, text);
+  };
+  const mread = (rel) => fs.readFileSync(path.join(mergeRepo, rel), "utf8");
+  const refOf = (name) => fs.readFileSync(path.join(mergeRepo, ".tgit", "refs", "heads", name), "utf8").trim();
+  fs.mkdirSync(mergeRepo, { recursive: true });
+  mw("base.txt", "base\n");
+  mw("shared.txt", "shared\n");
+  ok(await run(["init"], { cwd: mergeRepo }), "init merge repo");
+  ok(await run(["snapshot", "-m", "base"], { cwd: mergeRepo }), "merge base snapshot");
+  ok(await run(["branch", "feature"], { cwd: mergeRepo }), "merge branch feature");
+  ok(await run(["checkout", "feature"], { cwd: mergeRepo }), "merge checkout feature");
+  mw("shared.txt", "feature\n");
+  mw("feat.txt", "feature file\n");
+  ok(await run(["snapshot", "-m", "feature work"], { cwd: mergeRepo }), "merge feature snapshot");
+  ok(await run(["checkout", "main"], { cwd: mergeRepo }), "merge checkout main");
+  mw("base.txt", "main\n");
+  mw("main.txt", "main only\n");
+  ok(await run(["snapshot", "-m", "main work"], { cwd: mergeRepo }), "merge main snapshot");
+  const mainBeforeMerge = refOf("main");
+  let mergeOut = ok(await run(["merge", "feature"], { cwd: mergeRepo }), "merge feature into main");
+  assert(mergeOut.includes("Merged feature into main (merge commit "), "merge output mismatch:\n" + mergeOut);
+  assert(mread("shared.txt") === "feature\n" && mread("base.txt") === "main\n", "merge content mismatch");
+  assert(fs.existsSync(path.join(mergeRepo, "feat.txt")) && fs.existsSync(path.join(mergeRepo, "main.txt")), "merge lost added files");
+  const mergeId = refOf("main");
+  assert(mergeId !== mainBeforeMerge, "merge did not move main ref");
+  const mergeSnap = JSON.parse(fs.readFileSync(path.join(mergeRepo, ".tgit", "snapshots", mergeId + ".json"), "utf8"));
+  assert(mergeSnap.parent === mainBeforeMerge && mergeSnap.mergeParent && mergeSnap.mergeParent !== mainBeforeMerge, "merge parents missing");
+  const mergeShow = ok(await run(["show", "HEAD"], { cwd: mergeRepo }), "show merge snapshot");
+  assert(mergeShow.includes("Merge: " + mergeSnap.mergeParent) && mergeShow.includes("merge feature into main"), "merge show output mismatch:\n" + mergeShow);
+  // Conflict: both sides change shared.txt differently; no ref/worktree change.
+  ok(await run(["checkout", "-b", "side"], { cwd: mergeRepo }), "merge checkout side");
+  mw("shared.txt", "side\n");
+  ok(await run(["snapshot", "-m", "side work"], { cwd: mergeRepo }), "merge side snapshot");
+  ok(await run(["checkout", "main"], { cwd: mergeRepo }), "merge back to main");
+  mw("shared.txt", "main2\n");
+  ok(await run(["snapshot", "-m", "main2"], { cwd: mergeRepo }), "merge main2 snapshot");
+  const mainBeforeConflict = refOf("main");
+  const conflictResult = await run(["merge", "side"], { cwd: mergeRepo });
+  assert(conflictResult.code !== 0 && conflictResult.all.includes("merge conflict: 1 file(s)") && conflictResult.all.includes("conflict: shared.txt"), "merge conflict output mismatch:\n" + conflictResult.all);
+  assert(refOf("main") === mainBeforeConflict && mread("shared.txt") === "main2\n", "merge conflict must not change ref or worktree");
+  // Fast-forward and up-to-date.
+  ok(await run(["branch", "ff"], { cwd: mergeRepo }), "merge branch ff");
+  ok(await run(["checkout", "ff"], { cwd: mergeRepo }), "merge checkout ff");
+  mw("ff.txt", "fast forward\n");
+  ok(await run(["snapshot", "-m", "ff work"], { cwd: mergeRepo }), "merge ff snapshot");
+  const ffId = refOf("ff");
+  ok(await run(["checkout", "main"], { cwd: mergeRepo }), "merge checkout main for ff");
+  mergeOut = ok(await run(["merge", "ff"], { cwd: mergeRepo }), "merge fast-forward");
+  assert(mergeOut.includes("Fast-forward ff -> " + ffId.slice(0, 7)), "fast-forward output mismatch:\n" + mergeOut);
+  assert(refOf("main") === ffId && mread("ff.txt") === "fast forward\n", "fast-forward did not update ref/worktree");
+  mergeOut = ok(await run(["merge", "ff"], { cwd: mergeRepo }), "merge already up to date");
+  assert(mergeOut.includes("Already up to date."), "up-to-date output mismatch:\n" + mergeOut);
+  fail(await run(["merge"], { cwd: mergeRepo }), "merge missing args", "usage: tgit merge");
+  fail(await run(["merge", "no-such-branch"], { cwd: mergeRepo }), "merge unknown rev", "unknown revision");
+
+  console.log(`PASS tgit smoke [${mode}]: version/init/status/snapshot/log/show/files/diff/compare/branch/checkout/detached/errors/proxy-toggle/resolve-url/clone-proxy/clone-direct/gitignore/merge`);
   console.log("repo=" + repoDir + " home=" + home);
 } catch (err) {
   console.error("FAIL tgit smoke [" + mode + "]: " + err.message);
