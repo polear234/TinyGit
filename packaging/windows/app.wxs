@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="TinyGit" Language="1033" Codepage="936" Version="$(var.version)" Manufacturer="Chronospp Contributors" UpgradeCode="8621B3EB-54C2-4BB6-90B3-9F88E1C50B58">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of TinyGit is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <UIRef Id="WixUI_Minimal" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="TinyGit has been installed successfully.&#xD;&#xA;&#xD;&#xA;Open a new terminal and type: tgit" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.license)" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="TinyGit">
+          <Component Id="MainExe" Guid="*" Win64="yes">
+            <File Id="MainExeFile" Source="$(var.source)" Name="tgit.exe" KeyPath="yes" />
+            <Environment Id="PathEnv" Name="PATH" Value="[INSTALLDIR]" Permanent="no" Part="last" Action="set" System="yes" />
+          </Component>
+          <Component Id="Docs" Guid="*" Win64="yes">
+        <File Id="Doc_README_md" Source="README.md" KeyPath="yes" />
+        <File Id="Doc_CHANGELOG_md" Source="CHANGELOG.md" />
+        <File Id="Doc_LICENSE" Source="LICENSE" />
+          </Component>
+<Directory Id="D_examples" Name="examples">
+  <Component Id="C_examples" Guid="*" Win64="yes">
+    <File Id="F_examples_README_md" Source="examples\README.md" Name="README.md" KeyPath="yes" />
+  </Component>
+</Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="MainFeature" Title="TinyGit" Level="1">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="Docs" />
+      <ComponentRef Id="C_examples" />
+    </Feature>
+  </Product>
+</Wix>

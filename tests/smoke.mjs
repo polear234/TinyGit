@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const mode = process.env.TGIT_MODE || "cbe";
-const exe = path.join(root, "tgit.exe");
+const exe = process.env.APP_EXE || path.join(root, process.platform === "win32" ? "tgit.exe" : "tgit");
 const chpp = process.env.CHPP || path.resolve(root, "../../chronos/chpp.exe");
 const script = path.join(root, "tgit.chpp");
 const tmpRoot = path.join(root, "tests", "tmp-" + mode);
