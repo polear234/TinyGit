@@ -15,6 +15,7 @@ env:
   APP_TITLE: TinyGit
   UI_ENV: ""
   MODE_ENV: TGIT_MODE
+  CHPP_NO_CHMM_AUTOINSTALL: "1"
 
 jobs:
   windows:
